@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Voice AI</title>
+</head>
+
+<body>
+<h2>🎙 Voice Assistant</h2>
+
+<button onclick="start()">Start</button>
+<button onclick="stop()">Stop</button>
+
+<div id="status" style="color: gray; font-size: 0.9em;">idle</div>
+<div id="transcript" style="border:1px solid #000; height:150px; overflow:auto; margin-top:8px;"></div>
+
+<script>
+let ws;
+let micContext;       // 16 kHz context used only for mic capture
+let playbackContext;  // default-rate context for TTS playback (avoids speed distortion)
+let processor;
+let stream;
+
+let aiSpeaking = false;
+const audioQueue = [];     // decoded AudioBuffers waiting to play
+let playingSrc = null;     // currently playing BufferSourceNode
+
+function setStatus(text) {
+    document.getElementById("status").textContent = text;
+}
+
+function playNextChunk() {
+    if (audioQueue.length === 0) { playingSrc = null; return; }
+    const buf = audioQueue.shift();
+    const src = playbackContext.createBufferSource();
+    src.buffer = buf;
+    src.connect(playbackContext.destination);
+    src.onended = playNextChunk;
+    playingSrc = src;
+    src.start();
+}
+
+async function enqueueAudio(arrayBuffer) {
+    try {
+        // decodeAudioData resamples to playbackContext native rate automatically
+        const decoded = await playbackContext.decodeAudioData(arrayBuffer);
+        audioQueue.push(decoded);
+        if (!playingSrc) playNextChunk();
+    } catch (e) {
+        console.warn("audio decode error:", e);
+    }
+}
+
+function stopAllAudio() {
+    audioQueue.length = 0;
+    if (playingSrc) { try { playingSrc.stop(); } catch(_) {} playingSrc = null; }
+}
+
+async function start() {
+    ws = new WebSocket("ws://localhost:8000/ws");
+    ws.binaryType = "arraybuffer";
+
+    ws.onmessage = (event) => {
+        // TEXT messages
+        if (typeof event.data === "string") {
+            const data = JSON.parse(event.data);
+
+            if (data.type === "transcript") {
+                document.getElementById("transcript").innerHTML =
+                    "<p>" + data.text + "</p>";
+            }
+
+            if (data.type === "transcript_final") {
+                setStatus("thinking...");
+            }
+
+            if (data.type === "ai_done") {
+                // AI finished speaking — re-enable mic
+                aiSpeaking = false;
+                setStatus("listening");
+            }
+
+            if (data.type === "interrupt") {
+                // user started talking — stop any playing audio, re-enable mic
+                stopAllAudio();
+                aiSpeaking = false;
+                setStatus("listening");
+            }
+
+            return;
+        }
+
+        // BINARY — TTS audio chunk arriving: mute mic, enqueue for sequential playback
+        aiSpeaking = true;
+        setStatus("AI speaking...");
+        enqueueAudio(event.data.slice(0));  // .slice(0) detaches the buffer for decoding
+    };
+
+    ws.onopen = async () => {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+        playbackContext = new AudioContext();   // native device rate — no distortion
+        micContext = new AudioContext({ sampleRate: 16000 });
+        const source = micContext.createMediaStreamSource(stream);
+
+        processor = micContext.createScriptProcessor(4096, 1, 1);
+
+        // ScriptProcessor must reach destination to fire onaudioprocess;
+        // route through gain=0 so the mic is never heard through the speakers
+        const silentGain = micContext.createGain();
+        silentGain.gain.value = 0;
+        source.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(micContext.destination);
+
+        processor.onaudioprocess = (e) => {
+            if (ws.readyState !== 1) return;
+            if (aiSpeaking) return;   // ✅ mute mic while AI is speaking
+
+            const input = e.inputBuffer.getChannelData(0);
+            const buffer = new ArrayBuffer(input.length * 2);
+            const view = new DataView(buffer);
+
+            for (let i = 0; i < input.length; i++) {
+                const s = Math.max(-1, Math.min(1, input[i]));
+                view.setInt16(i * 2, s * 0x7fff, true);
+            }
+
+            ws.send(buffer);
+        };
+
+        setStatus("listening");
+    };
+
+    ws.onclose = () => setStatus("disconnected");
+    ws.onerror = (e) => { console.error(e); setStatus("error"); };
+}
+
+function stop() {
+    stopAllAudio();
+    if (processor) processor.disconnect();
+    if (micContext) micContext.close();
+    if (playbackContext) playbackContext.close();
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    if (ws) ws.close();
+    setStatus("stopped");
+}
+</script>
+
+</body>
+</html>
